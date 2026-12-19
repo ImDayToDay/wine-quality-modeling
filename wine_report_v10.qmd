@@ -1,0 +1,400 @@
+---
+title: "Can routine lab measurements predict Vinho Verde quality scores?"
+subtitle: "Evidence for the Comissão de Viticultura da Região dos Vinhos Verdes (CVRVV)"
+author: "Joseph Garey"
+date: today
+date-format: "D MMMM YYYY"
+format:
+  html:
+    theme: cosmo
+    embed-resources: true
+    code-fold: true
+    code-summary: "Show code"
+    toc: true
+    toc-depth: 2
+    toc-title: "Contents"
+    smooth-scroll: true
+    title-block-banner: "#7a1a2b"
+    title-block-banner-color: "white"
+    fig-width: 7
+    fig-height: 3.4
+    fig-align: center
+    fig-dpi: 150
+    max-width: 900px
+execute:
+  warning: false
+  message: false
+---
+
+```{=html}
+<style>
+  body { line-height: 1.6; }
+  h2 { border-bottom: 2px solid #9b2335; padding-bottom: .2em; margin-top: 2.2rem; }
+  table { font-size: .9rem; margin-left: auto; margin-right: auto; }
+  thead th { border-bottom: 2px solid #7a1a2b !important; }
+  .quarto-figure figcaption, .table-caption, caption { font-size: .85rem; color: #555; }
+  div.sourceCode { font-size: .8rem; }
+  table, figure, .quarto-figure { break-inside: avoid; page-break-inside: avoid; }
+  h2, h3 { break-after: avoid; page-break-after: avoid; }
+  @media print { h2 { break-after: avoid-page; } }
+</style>
+```
+
+```{r}
+#| label: analysis
+#| code-summary: "Show code: full analysis (data, models, cross-validation, bootstrap, diagnostics)"
+#| output: false
+library(tidyverse)
+library(broom)
+library(car)
+library(knitr)
+library(sandwich)
+library(lmtest)
+
+set.seed(2902)
+
+fmt   <- function(x, d = 2) formatC(x, format = "f", digits = d)
+pct   <- function(x, d = 0) paste0(formatC(100 * x, format = "f", digits = d), "%")
+pp    <- function(p) ifelse(p < 0.0001, "p < 0.0001", paste0("p = ", formatC(p, format = "f", digits = 4)))
+fp    <- function(p) ifelse(p < 0.0001, "< 0.0001", formatC(p, format = "f", digits = 4))
+dir_w <- function(b) ifelse(b > 0, "higher", "lower")
+lab   <- function(x) x |> str_replace("^log_", "log ") |> str_replace_all("_", " ")
+
+col_type <- c(red = "#9b2335", white = "#bfa24a")
+theme_set(theme_minimal(base_size = 11) +
+            theme(panel.grid.minor = element_blank(),
+                  strip.text = element_text(face = "bold"),
+                  panel.spacing = unit(1.4, "lines"),
+                  legend.position = "top"))
+
+url <- "https://archive.ics.uci.edu/static/public/186/wine+quality.zip"
+zip_file <- tempfile(fileext = ".zip")
+download.file(url, zip_file, mode = "wb", quiet = TRUE)
+dir_out <- tempfile()
+unzip(zip_file, exdir = dir_out)
+
+read_wine <- function(f, type) {
+  read_delim(file.path(dir_out, f), delim = ";", show_col_types = FALSE) |>
+    rename_with(~ gsub(" ", "_", .x)) |>
+    mutate(type = type)
+}
+raw <- bind_rows(read_wine("winequality-red.csv", "red"),
+                 read_wine("winequality-white.csv", "white"))
+
+wine <- distinct(raw)
+n_dup <- nrow(raw) - nrow(wine)
+n_before_out <- nrow(wine)
+wine <- wine |> filter(residual_sugar < 60, free_sulfur_dioxide < 200)  # two extreme white-wine rows
+n_out <- n_before_out - nrow(wine)
+
+n_red   <- sum(wine$type == "red")
+n_white <- sum(wine$type == "white")
+
+vif_all <- vif(lm(quality ~ type + fixed_acidity + volatile_acidity + citric_acid +
+                    residual_sugar + chlorides + free_sulfur_dioxide +
+                    total_sulfur_dioxide + density + pH + sulphates + alcohol,
+                  data = wine))
+vif_density <- vif_all[["density"]]
+
+wine <- wine |>
+  mutate(across(c(residual_sugar, chlorides, free_sulfur_dioxide,
+                  total_sulfur_dioxide, sulphates),
+                log, .names = "log_{.col}")) |>
+  select(quality, type, fixed_acidity, volatile_acidity, citric_acid,
+         log_residual_sugar, log_chlorides, log_free_sulfur_dioxide,
+         log_total_sulfur_dioxide, pH, log_sulphates, alcohol)
+
+preds <- setdiff(names(wine), c("quality", "type"))
+vif_after <- max(vif(lm(reformulate(preds, "quality"), data = wine)))
+
+var_tab <- tibble(
+  Variable = c("Fixed acidity", "Volatile acidity", "Citric acid", "Residual sugar",
+               "Chlorides", "Free sulfur dioxide", "Total sulfur dioxide", "Density",
+               "pH", "Sulphates", "Alcohol", "Quality"),
+  Unit = c("g/L (tartaric)", "g/L (acetic)", "g/L", "g/L", "g/L (sodium chloride)",
+           "mg/L", "mg/L", "g/cm³", "pH units", "g/L (potassium sulphate)", "% vol.",
+           "score 0 to 10"),
+  Role = c("Predictor", "Predictor", "Predictor", "Predictor (log)", "Predictor (log)",
+           "Predictor (log)", "Predictor (log)", "Dropped (VIF)", "Predictor",
+           "Predictor (log)", "Predictor", "Response"))
+
+f_pool <- as.formula(paste("quality ~ type +", paste(preds, collapse = " + ")))
+f_int  <- as.formula(paste("quality ~ type * (", paste(preds, collapse = " + "), ")"))
+pool_test <- anova(lm(f_pool, wine), lm(f_int, wine))
+F_pool <- pool_test$F[2]
+p_pool <- pool_test$`Pr(>F)`[2]
+
+sel <- function(d) {
+  full <- lm(reformulate(preds, "quality"), data = d)
+  step(full, scope = list(lower = ~ 1), k = log(nrow(d)), trace = 0)
+}
+dat  <- split(wine, wine$type)
+fits <- map(dat, sel)
+
+rob <- function(m, tp) {
+  V  <- vcovHC(m, type = "HC3")
+  ct <- coeftest(m, vcov. = V)
+  ci <- coefci(m, vcov. = V)
+  tibble(type = tp, term = rownames(ct), estimate = ct[, 1], se_rob = ct[, 2],
+         p_rob = ct[, 4], lo = ci[, 1], hi = ci[, 2])
+}
+rob_tab <- imap_dfr(fits, ~ rob(.x, .y)) |> filter(term != "(Intercept)")
+cls_tab <- imap_dfr(fits, ~ tidy(.x) |> mutate(type = .y)) |>
+  filter(term != "(Intercept)") |>
+  select(type, term, p_cls = p.value, se_cls = std.error)
+cmp      <- left_join(rob_tab, cls_tab, by = c("type", "term"))
+n_flip   <- sum((cmp$p_cls < 0.05) != (cmp$p_rob < 0.05))
+se_ratio <- mean(cmp$se_rob / cmp$se_cls)
+
+coef_tab <- cmp |>
+  transmute(Type = str_to_title(type), Term = lab(term),
+            Estimate = fmt(estimate, 3), `95% CI (robust)` = paste(fmt(lo, 3), "to", fmt(hi, 3)),
+            `p (robust)` = fp(p_rob))
+
+fit_stats <- imap_dfr(fits, ~ glance(.x) |> mutate(type = .y))
+cf    <- function(tp, term) unname(coef(fits[[tp]])[term])
+n_sel <- map_int(fits, ~ length(coef(.x)) - 1)
+
+cv_run <- function(reps = 5, K = 10) {
+  full_f <- reformulate(preds, "quality")
+  map_dfr(seq_len(reps), function(r) {
+    w <- wine |> group_by(type) |>
+      mutate(fold = sample(rep(seq_len(K), length.out = n()))) |> ungroup()
+    map_dfr(seq_len(K), function(k) {
+      tr <- filter(w, fold != k); te <- filter(w, fold == k)
+      pooled <- lm(f_pool, data = tr)
+      map_dfr(c("red", "white"), function(tp) {
+        trt <- filter(tr, type == tp); tet <- filter(te, type == tp)
+        tibble(rep = r, type = tp, y = tet$quality,
+               `Intercept only` = mean(trt$quality),
+               Full             = predict(lm(full_f, trt), tet),
+               `BIC-selected`   = predict(sel(trt), tet),
+               `Pooled + type`  = predict(pooled, tet))
+      })
+    })
+  })
+}
+cv_raw <- cv_run()
+cv_sum <- cv_raw |>
+  pivot_longer(-c(rep, type, y), names_to = "model", values_to = "pred") |>
+  group_by(rep, type, model) |>
+  summarise(rmse = sqrt(mean((y - pred)^2)), mae = mean(abs(y - pred)), .groups = "drop") |>
+  group_by(type, model) |>
+  summarise(RMSE = mean(rmse), MAE = mean(mae), .groups = "drop")
+rm_  <- function(tp, mod) cv_sum |> filter(type == tp, model == mod) |> pull(RMSE)
+gain <- function(tp) 1 - rm_(tp, "BIC-selected") / rm_(tp, "Intercept only")
+
+w1 <- cv_raw |> group_by(type) |>
+  summarise(model = mean(abs(y - `BIC-selected`) <= 1),
+            base  = mean(abs(y - `Intercept only`) <= 1))
+w1m <- function(tp, col) w1[[col]][w1$type == tp]
+scr <- cv_raw |> group_by(type) |>
+  summarise(flagged = mean(`BIC-selected` < 5.5),
+            recall  = sum(`BIC-selected` < 5.5 & y <= 5) / sum(y <= 5), .groups = "drop")
+sc <- function(tp, col) scr[[col]][scr$type == tp]
+
+boot_stab <- function(d, B = 500) {
+  res <- vector("list", B); sets <- character(B)
+  for (b in seq_len(B)) {
+    m  <- sel(d[sample(nrow(d), replace = TRUE), ])
+    co <- coef(m)[-1]
+    res[[b]] <- tibble(term = names(co), est = unname(co))
+    sets[b]  <- paste(sort(names(co)), collapse = "+")
+  }
+  list(coefs = bind_rows(res), sets = sets)
+}
+B <- 500
+boots <- map(dat, boot_stab, B = B)
+
+stab <- imap_dfr(boots, function(bt, tp) {
+  tibble(term = preds) |>
+    left_join(bt$coefs |> group_by(term) |>
+                summarise(n = n(), sd = sd(est), .groups = "drop"), by = "term") |>
+    mutate(type = tp, freq = replace_na(n, 0) / B)
+})
+same_model <- imap_dfr(boots, function(bt, tp) {
+  final_set <- paste(sort(names(coef(fits[[tp]])[-1])), collapse = "+")
+  tibble(type = tp, same = mean(bt$sets == final_set))
+})
+sm <- function(tp) same_model |> filter(type == tp) |> pull(same)
+stable_n <- stab |> filter(freq >= 0.9) |> count(type) |> deframe()
+both_stable <- stab |> filter(freq >= 0.9) |> count(term) |> filter(n == 2) |> pull(term) |>
+  lab() |> paste(collapse = " and ")
+stable_names <- stab |> filter(freq >= 0.9) |> arrange(desc(freq)) |> group_by(type) |>
+  summarise(v = paste(lab(term), collapse = ", "), .groups = "drop") |> deframe()
+
+aug <- imap_dfr(fits, ~ augment(.x) |> mutate(type = .y))
+tail_pct <- aug |> group_by(type) |> summarise(p = mean(abs(.std.resid) > 3)) |> deframe()
+reset_p <- map_dbl(fits, ~ resettest(.x, power = 2:3, type = "fitted")$p.value)
+reset_txt <- paste0("gave p = ", fp(reset_p[["red"]]), " (red) and ", fp(reset_p[["white"]]), " (white), ",
+  if (any(reset_p <= 0.05)) paste0("so mild curvature remains for ", paste(names(reset_p)[reset_p <= 0.05], collapse = " and "), " wine") else "so there is no evidence of curvature")
+diag_tab <- imap_dfr(fits, function(m, tp) {
+  tibble(Type = str_to_title(tp),
+         `Non-constant variance (p)` = fp(ncvTest(m)$p),
+         `Max Cook's D` = max(cooks.distance(m)),
+         `Max VIF` = max(vif(m)),
+         `RESET (p)` = fp(resettest(m, power = 2:3, type = "fitted")$p.value),
+         `Residuals beyond ±3 SD` = pct(tail_pct[[tp]], 1))
+})
+```
+
+## Abstract
+
+The Comissão de Viticultura da Região dos Vinhos Verdes (CVRVV) certifies Vinho Verde wines using slow, costly sensory panels. We asked whether routine laboratory measurements predict panel quality scores, and whether one linear model serves both wine types. Using `r format(n_red, big.mark=",")` red and `r format(n_white, big.mark=",")` white de-duplicated samples, a partial F-test `r ifelse(p_pool < 0.05, "rejected", "did not reject")` pooling (`r pp(p_pool)`), so we fitted separate BIC-selected regressions. Cross-validated RMSE was `r fmt(rm_("red","BIC-selected"))` (red) and `r fmt(rm_("white","BIC-selected"))` (white), `r pct(gain("red"))` and `r pct(gain("white"))` below guessing the average score. Only `r both_stable` were selected in 90%+ of bootstrap resamples for both types.
+
+## Introduction
+
+If routine laboratory measurements predict panel scores, the CVRVV could prioritise samples or flag likely low scorers. We ask:
+
+1. How accurately do lab measurements predict panel quality?
+2. Can one linear model serve red and white wines?
+3. Which measurements matter, and how stable is that conclusion?
+
+## Dataset
+
+The Wine Quality data (Cortez et al., 2009), hosted by the UCI Machine Learning Repository, describe Portuguese Vinho Verde samples tested at the CVRVV between 2004 and 2007. The CVRVV laboratory measured eleven physicochemical properties of each submitted wine (@tbl-vars), and a sensory panel rated it. Quality is the median rating (0 to 10) of at least three assessors. Analysis used R and the tidyverse (Wickham et al., 2019).
+
+```{r}
+#| label: tbl-vars
+#| tbl-cap: "Variables in the Wine Quality data and how each is used."
+kable(var_tab, align = "lll")
+```
+
+We removed `r format(n_dup, big.mark=",")` exact duplicate rows, which inflate cross-validated accuracy, and `r n_out` white wines far beyond the rest of the data (residual sugar above 60 g/L or free sulfur dioxide above 200 mg/L) that dominated preliminary fits. Right-skewed predictors were log-transformed. Density had a variance inflation factor (VIF) of `r fmt(vif_density, 1)`, driven by alcohol and sugar, so it was dropped; the ten remaining predictors had a largest VIF of `r fmt(vif_after, 1)`. Most scores lie between 5 and 7 (@fig-quality).
+
+```{r}
+#| label: fig-quality
+#| fig-cap: "Distribution of quality scores by wine type (after cleaning)."
+#| fig-height: 3
+wine |> count(type, quality) |> group_by(type) |> mutate(p = n / sum(n)) |>
+  ggplot(aes(factor(quality), p, fill = type)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = ifelse(p > 0.05, pct(p), "")),
+            position = position_dodge(width = 0.8), vjust = -0.4, size = 3) +
+  scale_fill_manual(values = col_type, labels = str_to_title) +
+  scale_y_continuous(labels = scales::label_percent(), expand = expansion(mult = c(0, 0.1))) +
+  labs(x = "Quality score", y = "Share of wines", fill = NULL)
+```
+
+## Model selection
+
+A partial F-test comparing a pooled model (common slopes plus a type intercept) with one allowing type-specific slopes gave F = `r fmt(F_pool, 1)` (`r pp(p_pool)`), so slopes differ by type. We therefore selected a model separately for each type, using identical stepwise selection by BIC (Schwarz, 1978), favouring parsimony, from all ten predictors. BIC retained `r n_sel[["red"]]` predictors for red and `r n_sel[["white"]]` for white wine (@tbl-coef); adjusted R² was `r fmt(fit_stats$adj.r.squared[fit_stats$type=="red"], 2)` and `r fmt(fit_stats$adj.r.squared[fit_stats$type=="white"], 2)`. Because variance was not constant, @tbl-coef reports robust HC3 intervals and p-values (Long & Ervin, 2000).
+
+```{r}
+#| label: tbl-coef
+#| tbl-cap: "Final BIC-selected models with HC3 robust 95% confidence intervals. For log-scaled predictors, multiply the coefficient by log(2) ≈ 0.69 for the effect of doubling."
+kable(coef_tab, align = c("l", "l", "r", "r", "r"))
+```
+
+## Model evaluation
+
+We used 10-fold cross-validation repeated five times, stratified by wine type, with BIC selection repeated inside every training fold to avoid optimistic estimates. We compared intercept-only, full, BIC-selected and pooled-with-type models (@tbl-cv).
+
+```{r}
+#| label: tbl-cv
+#| tbl-cap: "Repeated 10-fold cross-validated error (average of five repeats). Lower is better."
+cv_sum |> arrange(type, RMSE) |>
+  mutate(type = str_to_title(type)) |>
+  rename(Type = type, Model = model) |>
+  kable(digits = 3, align = c("l", "l", "r", "r"))
+```
+
+The BIC-selected model matched the full model's error with fewer predictors. Pooling cost `r fmt(rm_("red","Pooled + type") - rm_("red","BIC-selected"), 3)` RMSE for red but only `r fmt(rm_("white","Pooled + type") - rm_("white","BIC-selected"), 3)` for white, so separate models matter mainly for red wine.
+
+**Stability.** We bootstrapped the entire selection procedure `r B` times per type (@fig-stab). Predictors chosen in at least 90% of resamples numbered `r stable_n[["red"]]` (red) and `r stable_n[["white"]]` (white); the rest are fragile. The exact final model recurred in only `r pct(sm("red"))` (red) and `r pct(sm("white"))` (white) of resamples, so trust the stable predictors, not the exact model.
+
+```{r}
+#| label: fig-stab
+#| fig-cap: "Bootstrap inclusion frequency of each predictor in the BIC-selected model (500 resamples). Solid points: stable predictors (at least 90%, right of the dashed line); faded points: fragile predictors."
+#| fig-height: 4.2
+stab |>
+  mutate(term = lab(term),
+         status = ifelse(freq >= 0.9, "Stable (at least 90%)", "Fragile")) |>
+  mutate(term = fct_reorder(term, freq, .fun = mean)) |>
+  ggplot(aes(freq, term, colour = type, alpha = status)) +
+  geom_vline(xintercept = 0.9, linetype = "dashed", colour = "grey40") +
+  geom_segment(aes(x = 0, xend = freq, yend = term), linewidth = 1.6, lineend = "round") +
+  geom_point(size = 3.4) +
+  geom_text(aes(x = 1.08, label = pct(freq)), hjust = 0, size = 3, colour = "grey20", alpha = 1) +
+  scale_colour_manual(values = col_type, guide = "none") +
+  scale_alpha_manual(values = c("Stable (at least 90%)" = 1, Fragile = 0.5), name = NULL) +
+  scale_x_continuous(labels = scales::label_percent(), breaks = seq(0, 1, 0.25), limits = c(0, 1.22)) +
+  facet_wrap(~ str_to_title(type)) +
+  labs(x = "Bootstrap inclusion frequency", y = NULL)
+```
+
+## Assumptions
+
+- **Linearity:** the smoothers in @fig-resid are close to flat, and Ramsey's RESET test `r reset_txt` (@tbl-diag).
+- **Constant variance:** the non-constant variance test rejected for both types (@tbl-diag), so we report HC3 robust inference; `r ifelse(n_flip == 0, "no predictor", paste(n_flip, "predictors"))` changed significance.
+- **Normality:** @fig-qq shows heavier tails than normal, mainly in the lower tail: `r pct(tail_pct[["red"]], 1)` of red and `r pct(tail_pct[["white"]], 1)` of white residuals lie beyond ±3 SD, against 0.3% expected. Coefficient inference is robust with large samples; normal prediction intervals are not.
+- **Influence, collinearity and independence:** in the final models, maximum Cook's distance was `r fmt(max(diag_tab$"Max Cook's D"), 2)` and maximum VIF `r fmt(max(diag_tab$"Max VIF"), 1)`. Wines from one producer are probably correlated (no producer identifier exists to test this), so standard errors may be too small.
+
+```{r}
+#| label: fig-resid
+#| fig-cap: "Residuals against fitted values with a smoother (coloured line), by wine type. Diagonal bands arise because quality is an integer."
+ggplot(aug, aes(.fitted, .resid)) +
+  geom_point(alpha = 0.25, size = 0.8, colour = "grey25") +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_smooth(aes(colour = type), method = "gam", formula = y ~ s(x, bs = "cs"),
+              se = FALSE, linewidth = 1.2, show.legend = FALSE) +
+  scale_colour_manual(values = col_type) +
+  facet_wrap(~ str_to_title(type), scales = "free_x") +
+  labs(x = "Fitted value", y = "Residual")
+```
+
+```{r}
+#| label: fig-qq
+#| fig-cap: "Normal Q-Q plot of standardised residuals, by wine type. The coloured line shows where points would fall under normality."
+ggplot(aug, aes(sample = .std.resid)) +
+  stat_qq(alpha = 0.3, size = 0.8, colour = "grey25") +
+  stat_qq_line(aes(colour = type), linewidth = 1, show.legend = FALSE) +
+  scale_colour_manual(values = col_type) +
+  facet_wrap(~ str_to_title(type)) +
+  labs(x = "Theoretical quantiles", y = "Standardised residuals")
+```
+
+```{r}
+#| label: tbl-diag
+#| tbl-cap: "Diagnostic summaries for the final models."
+kable(diag_tab, digits = 3, align = c("l", "r", "r", "r", "r", "r"))
+```
+
+## Findings
+
+The final models placed `r pct(w1m("red","model"))` (red) and `r pct(w1m("white","model"))` (white) of held-out wines within one point of the panel score, against `r pct(w1m("red","base"))` and `r pct(w1m("white","base"))` for the baseline. Predictions are compressed toward the middle (@fig-pred), so very low and very high scores are predicted less reliably. Flagging wines predicted below 5.5 for priority tasting would select `r pct(sc("red","flagged"))` of red and `r pct(sc("white","flagged"))` of white wines, capturing `r pct(sc("red","recall"))` and `r pct(sc("white","recall"))` of those scoring 5 or less, a stronger screen for `r ifelse(sc("red","recall") > sc("white","recall"), "red", "white")` wine.
+
+```{r}
+#| label: fig-pred
+#| fig-cap: "Out-of-fold predictions from the BIC-selected models against panel scores (first cross-validation repeat). Numbers at the base show wines per score. Predictions rise with quality but are compressed toward the middle."
+d5 <- cv_raw |> filter(rep == 1) |> mutate(score = factor(y))
+ggplot(d5, aes(score, `BIC-selected`, fill = type)) +
+  geom_boxplot(outlier.size = 0.6, outlier.alpha = 0.3, show.legend = FALSE) +
+  geom_text(data = count(d5, type, score), aes(score, y = -Inf, label = n),
+            inherit.aes = FALSE, vjust = -0.6, size = 2.8, colour = "grey30") +
+  scale_fill_manual(values = col_type) +
+  scale_y_continuous(expand = expansion(mult = c(0.08, 0.04))) +
+  facet_wrap(~ str_to_title(type), scales = "free_x") +
+  labs(x = "Panel quality score", y = "Cross-validated prediction")
+```
+
+Holding other measurements fixed, each additional percentage point of alcohol was associated with a `r fmt(abs(cf("red","alcohol")), 2)` point `r dir_w(cf("red","alcohol"))` average score in red wine and `r fmt(abs(cf("white","alcohol")), 2)` point `r dir_w(cf("white","alcohol"))` in white. Each additional 1 g/L of volatile acidity was associated with a `r fmt(abs(cf("red","volatile_acidity")), 2)` point `r dir_w(cf("red","volatile_acidity"))` score in red and `r fmt(abs(cf("white","volatile_acidity")), 2)` point `r dir_w(cf("white","volatile_acidity"))` in white. Doubling sulphates was linked to a `r fmt(abs(cf("red","log_sulphates")) * log(2), 2)` point `r dir_w(cf("red","log_sulphates"))` score in red and `r fmt(abs(cf("white","log_sulphates")) * log(2), 2)` point `r dir_w(cf("white","log_sulphates"))` in white. These are associations, not guaranteed effects.
+
+## Conclusion
+
+Routine measurements predict panel scores better than guessing the mean, enough to prioritise samples for tasting but not to replace the panel. The pooling test `r ifelse(p_pool < 0.05, "supports", "does not clearly reject")` separate models, mainly for red wine. `r str_to_sentence(both_stable)` were the only predictors selected in at least 90% of resamples for both types, so the CVRVV should rely on them above all.
+
+Further limitations: confidence intervals ignore uncertainty from choosing predictors; transformations, the density drop and the pooling test used all data before cross-validation, a small source of optimism; and the data cover one region and period (2004 to 2007), so performance on current vintages is unknown. Future work could model producer effects and validate on recent vintages.
+
+## Acknowledgements
+
+**References**
+
+- Cortez, P., Cerdeira, A., Almeida, F., Matos, T., & Reis, J. (2009). Modeling wine preferences by data mining from physicochemical properties. *Decision Support Systems, 47*(4), 547–553. https://www.sciencedirect.com/science/article/abs/pii/S0167923609001377?via%3Dihub
+- Long, J. S., & Ervin, L. H. (2000). Using heteroscedasticity consistent standard errors in the linear regression model. *The American Statistician, 54*(3), 217–224. https://www.tandfonline.com/doi/abs/10.1080/00031305.2000.10474549
+- Schwarz, G. (1978). Estimating the dimension of a model. *The Annals of Statistics, 6*(2), 461–464. https://projecteuclid.org/journals/annals-of-statistics/volume-6/issue-2/Estimating-the-Dimension-of-a-Model/10.1214/aos/1176344136.full
+- Wickham, H. et al. (2019). Welcome to the tidyverse. *Journal of Open Source Software, 4*(43), 1686. https://joss.theoj.org/papers/10.21105/joss.01686
+
+**AI statement.** Used Claude to review drafts against the marking criteria.
+
+**Other acknowledgements.** No other assistance was received.
